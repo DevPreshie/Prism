@@ -1,0 +1,13 @@
+# .trivyignore — Trivy vulnerability ignore baseline
+#
+# Format: one CVE / GHSA ID per line, with a comment explaining why it is
+# accepted and when it should be reviewed.
+#
+# Review process: each entry must be justified in a PR and revisited on the
+# scheduled weekly scan or when the advisory is updated.
+#
+# Template for new entries:
+#   CVE-YYYY-NNNNN  # pkg: <package>, reason: <brief>, review-by: YYYY-MM-DD
+
+# Example (remove before merging real entries):
+# CVE-2023-00000  # example-lib: upstream fix not released yet, review-by: 2025-01-01

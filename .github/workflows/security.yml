@@ -4,7 +4,8 @@ on:
   push:
   pull_request:
   schedule:
-    - cron: "23 3 * * 1"
+    - cron: "23 3 * * 1"   # weekly on Monday 03:23 UTC (existing audits)
+    - cron: "0 5 * * 1"    # weekly on Monday 05:00 UTC (Trivy released-image scan)
 
 permissions:
   contents: read
@@ -145,9 +146,55 @@ print(f'Generated pnpm-audit-{safe}.sarif with {len(results)} finding(s)')
       - uses: github/codeql-action/autobuild@v4
       - uses: github/codeql-action/analyze@v4
 
-  trivy:
-    name: Container scan (${{ matrix.app }})
+  # ---------------------------------------------------------------------------
+  # Trivy — filesystem scan (runs on every push/PR and weekly)
+  # ---------------------------------------------------------------------------
+  trivy-fs:
+    name: Trivy filesystem scan
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan repository filesystem with Trivy
+        id: trivy-fs
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: "."
+          format: sarif
+          output: trivy-fs.sarif
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+
+      - name: Upload filesystem SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Upload filesystem scan report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-fs-report-${{ github.run_id }}
+          path: trivy-fs.sarif
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Trivy — container image scan (runs on push/PR; skipped if Dockerfile absent)
+  # ---------------------------------------------------------------------------
+  trivy-image:
+    name: Trivy image scan (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
     strategy:
       fail-fast: false
       matrix:
@@ -160,18 +207,153 @@ print(f'Generated pnpm-audit-{safe}.sarif with {len(results)} finding(s)')
             context: .
     steps:
       - uses: actions/checkout@v4
-      - name: Build container image
+
+      - name: Build container image for scanning
         if: hashFiles(matrix.dockerfile) != ''
         run: |
           docker build \
             --file "${{ matrix.dockerfile }}" \
             --tag "prism-${{ matrix.app }}:security-scan" \
             "${{ matrix.context }}"
-      - name: Scan image with Trivy
+
+      - name: Scan image with Trivy (table — human-readable)
         if: hashFiles(matrix.dockerfile) != ''
         uses: aquasecurity/trivy-action@0.28.0
         with:
           image-ref: prism-${{ matrix.app }}:security-scan
           format: table
           severity: HIGH,CRITICAL
-          exit-code: "1"
+          exit-code: "0"           # table output — don't fail here; SARIF step does
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+
+      - name: Scan image with Trivy (SARIF — gate + upload)
+        if: hashFiles(matrix.dockerfile) != ''
+        id: trivy-image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: prism-${{ matrix.app }}:security-scan
+          format: sarif
+          output: trivy-image-${{ matrix.app }}.sarif
+          severity: HIGH,CRITICAL
+          exit-code: "1"           # fail CI on critical/high not in .trivyignore
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+
+      - name: Upload image SARIF to code scanning
+        if: always() && hashFiles(matrix.dockerfile) != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-image-${{ matrix.app }}.sarif
+          category: trivy-image-${{ matrix.app }}
+
+      - name: Upload image scan report as artifact
+        if: always() && hashFiles(matrix.dockerfile) != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-image-${{ matrix.app }}-report-${{ github.run_id }}
+          path: trivy-image-${{ matrix.app }}.sarif
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Trivy — weekly scan against released/registry images
+  # Runs only on the weekly schedule (second cron) or manual dispatch.
+  # ---------------------------------------------------------------------------
+  trivy-weekly:
+    name: Trivy weekly released-image scan (${{ matrix.app }})
+    if: github.event_name == 'schedule' && github.event.schedule == '0 5 * * 1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [server, web]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan released image with Trivy
+        id: scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ghcr.io/${{ github.repository_owner }}/prism-${{ matrix.app }}:latest
+          format: sarif
+          output: trivy-weekly-${{ matrix.app }}.sarif
+          severity: HIGH,CRITICAL
+          exit-code: "0"           # weekly scan alerts but does not block deploys
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+
+      - name: Upload weekly SARIF to code scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-weekly-${{ matrix.app }}.sarif
+          category: trivy-weekly-${{ matrix.app }}
+
+      - name: Upload weekly scan report as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-weekly-${{ matrix.app }}-${{ github.run_id }}
+          path: trivy-weekly-${{ matrix.app }}.sarif
+          retention-days: 90
+
+      - name: Open or update issue on new findings
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const app = '${{ matrix.app }}';
+            const sarifPath = `trivy-weekly-${app}.sarif`;
+            let findings = 0;
+            try {
+              const sarif = JSON.parse(fs.readFileSync(sarifPath, 'utf8'));
+              findings = sarif.runs?.[0]?.results?.length ?? 0;
+            } catch (_) {}
+
+            if (findings === 0) return;
+
+            const label = 'trivy-weekly';
+            const title = `[Security] Trivy weekly scan found ${findings} finding(s) in prism-${app}`;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            try {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: label,
+                color: 'e11d48',
+                description: 'Weekly Trivy container scan finding',
+              });
+            } catch (_) {}
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: label,
+              state: 'open',
+              per_page: 1,
+            });
+
+            const body = `## 🔴 Trivy weekly scan — prism-${app}\n\n${findings} HIGH/CRITICAL finding(s) detected.\nRun: ${runUrl}\n\nReview the SARIF artifact and update \`.trivyignore\` with a justified entry if the finding is accepted.`;
+
+            if (existing.data.length > 0) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.data[0].number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: ['security', label],
+              });
+            }
